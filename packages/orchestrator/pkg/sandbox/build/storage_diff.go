@@ -157,6 +157,16 @@ func (b *File) createDiff(ctx context.Context, buildID uuid.UUID) (Diff, error) 
 		}
 		loaded, lerr := refreshHeader(ctx, b.persistence, buildID, b.fileType, refreshCauseProactive)
 		if lerr != nil {
+			if errors.Is(lerr, storage.ErrObjectNotExist) {
+				// Legacy template: data file exists at the basic uncompressed
+				// path but no header sidecar was ever uploaded. Mirrors
+				// (*template.Storage).NewStorage's "old style template without
+				// a header" fallback for the self build; keep the upstream we
+				// already opened at the basic path and latch as uncompressed.
+				initialFT = storage.UncompressedFullFrameTable
+
+				break
+			}
 			return nil, fmt.Errorf("createDiff: proactive header load for build %s: %w", buildID, lerr)
 		}
 		// Promote loaded header on self-match so future pauses inherit the
@@ -400,6 +410,11 @@ func (b *StorageDiff) reloadProactive(ctx context.Context) error {
 
 // reloadSourceLocked re-fetches the header and reopens upstream. Caller must
 // hold refreshMu. The cause is propagated to refreshHeader's telemetry label.
+//
+// If the header sidecar is missing (ErrObjectNotExist) we fall back to the
+// basic uncompressed path — same semantics as createDiff's default branch and
+// (*template.Storage).NewStorage, covering legacy templates that were uploaded
+// before sidecar headers existed.
 func (b *StorageDiff) reloadSourceLocked(ctx context.Context, cause string) error {
 	bid, err := uuid.Parse(b.buildID)
 	if err != nil {
@@ -407,7 +422,17 @@ func (b *StorageDiff) reloadSourceLocked(ctx context.Context, cause string) erro
 	}
 	loaded, err := refreshHeader(ctx, b.persistence, bid, b.diffType, cause)
 	if err != nil {
-		return fmt.Errorf("reloadSourceLocked: load header for build %s: %w", b.buildID, err)
+		if !errors.Is(err, storage.ErrObjectNotExist) {
+			return fmt.Errorf("reloadSourceLocked: load header for build %s: %w", b.buildID, err)
+		}
+		path := storage.Paths{BuildID: b.buildID}.DataFile(string(b.diffType), storage.CompressionNone)
+		upstream, openErr := b.persistence.OpenSeekable(ctx, path, b.storageObjectType)
+		if openErr != nil {
+			return fmt.Errorf("reloadSourceLocked: reopen legacy uncompressed upstream for build %s at %s: %w", b.buildID, path, openErr)
+		}
+		b.source.Store(&source{upstream: upstream, fullDiffFrameTable: storage.UncompressedFullFrameTable})
+
+		return nil
 	}
 	upstream, _, ft, err := openFromLoadedHeader(ctx, b.persistence, loaded, b.diffType, b.storageObjectType)
 	if err != nil {

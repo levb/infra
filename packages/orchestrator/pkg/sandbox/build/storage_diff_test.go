@@ -375,6 +375,105 @@ func TestStorageDiff_ReloadSourceLatchesV3AsUncompressed(t *testing.T) {
 	require.Equal(t, payload[:readLen], buf)
 }
 
+// Legacy template: the ancestor's data file exists at the basic uncompressed
+// path but no header sidecar was ever uploaded. createDiff must absorb the
+// ErrObjectNotExist from refreshHeader, latch the already-probed basic-path
+// upstream as authoritatively uncompressed, and serve reads. Mirrors the
+// "old style template without a header" fallback in
+// (*template.Storage).NewStorage. Pre-fix this path returned the wrapped
+// ErrObjectNotExist from refreshHeader, bricking sandbox resume for any
+// pre-sidecar ancestor referenced from a peer-served (Builds-less) header.
+func TestStorageDiff_MissingAncestorHeaderFallsBackToUncompressed(t *testing.T) {
+	t.Parallel()
+
+	const payloadSize = 256 * 1024
+	readLen := testBlockSize
+
+	aID := uuid.New()
+	payload := bytes.Repeat([]byte("legacy-ancestor-"), payloadSize/len("legacy-ancestor-")+1)[:payloadSize]
+
+	// Current header: V4, maps to A, no Builds entry for A (simulates a
+	// peer-served header where backfillMissingV3UncompressedBuilds was skipped).
+	bHeader := buildHeader(t, uuid.New(), payloadSize, aID)
+
+	aPaths := storage.Paths{BuildID: aID.String()}
+	provider := storage.NewMockStorageProvider(t)
+
+	// One open at the basic uncompressed path: the probe seekable doubles as
+	// the read upstream once the fallback latches it.
+	rawSeekable := storage.NewMockSeekable(t)
+	rawSeekable.EXPECT().
+		Size(mock.Anything).
+		Return(int64(payloadSize), nil).Once()
+	rawSeekable.EXPECT().
+		OpenRangeReader(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, off, length int64, _ *storage.FrameTable) (io.ReadCloser, error) {
+			end := min(off+length, int64(len(payload)))
+
+			return io.NopCloser(bytes.NewReader(payload[off:end])), nil
+		})
+	provider.EXPECT().
+		OpenSeekable(mock.Anything, aPaths.DataFile(storage.MemfileName, storage.CompressionNone), mock.Anything).
+		Return(rawSeekable, nil).Once()
+
+	// Header sidecar is missing — the very-old-template case.
+	provider.EXPECT().
+		OpenBlob(mock.Anything, aPaths.HeaderFile(storage.MemfileName), mock.Anything).
+		Return(nil, storage.ErrObjectNotExist).Once()
+
+	require.Equal(t, payload[:readLen], runRead(t, bHeader, provider, readLen))
+}
+
+// Same legacy fallback on the read-time refresh path: a StorageDiff bootstrapped
+// without an authoritative FT funnels the first read through reloadSourceLocked,
+// which must absorb ErrObjectNotExist from the sidecar load and reopen the
+// basic path as authoritatively uncompressed.
+func TestStorageDiff_ReloadSourceLatchesMissingHeaderAsUncompressed(t *testing.T) {
+	t.Parallel()
+
+	const payloadSize = 64 * 1024
+	readLen := testBlockSize
+
+	aID := uuid.New()
+	payload := bytes.Repeat([]byte("legacy-reload-"), payloadSize/len("legacy-reload-")+1)[:payloadSize]
+
+	aPaths := storage.Paths{BuildID: aID.String()}
+	provider := storage.NewMockStorageProvider(t)
+
+	provider.EXPECT().
+		OpenBlob(mock.Anything, aPaths.HeaderFile(storage.MemfileName), mock.Anything).
+		Return(nil, storage.ErrObjectNotExist).Once()
+
+	rawSeekable := storage.NewMockSeekable(t)
+	rawSeekable.EXPECT().
+		OpenRangeReader(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+		RunAndReturn(func(_ context.Context, off, length int64, _ *storage.FrameTable) (io.ReadCloser, error) {
+			end := min(off+length, int64(len(payload)))
+
+			return io.NopCloser(bytes.NewReader(payload[off:end])), nil
+		})
+	provider.EXPECT().
+		OpenSeekable(mock.Anything, aPaths.DataFile(storage.MemfileName, storage.CompressionNone), mock.Anything).
+		Return(rawSeekable, nil).Once()
+
+	m, err := blockmetrics.NewMetrics(noop.NewMeterProvider())
+	require.NoError(t, err)
+
+	// Bootstrap with no latched FT — the first read with a nil caller FT funnels
+	// through reloadSourceLocked. The bootstrap seekable is never read from.
+	bootstrap := storage.NewMockSeekable(t)
+	diff, err := newStorageDiff(t.TempDir(), aID.String(), Memfile, storage.MemfileObjectType,
+		testBlockSize, m, provider, bootstrap, int64(payloadSize), nil, &featureflags.Client{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = diff.Close() })
+
+	buf := make([]byte, readLen)
+	n, err := diff.ReadAt(t.Context(), buf, 0, nil)
+	require.NoError(t, err)
+	require.Equal(t, int(readLen), n)
+	require.Equal(t, payload[:readLen], buf)
+}
+
 // runRead wires up a File over a fresh DiffStore + noop metrics and returns
 // the first `n` bytes read from offset 0.
 func runRead(t *testing.T, h *header.Header, provider storage.StorageProvider, n int64) []byte {
