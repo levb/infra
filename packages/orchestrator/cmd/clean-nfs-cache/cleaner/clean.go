@@ -8,15 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"go.uber.org/zap"
 
 	"github.com/e2b-dev/infra/packages/shared/pkg/logger"
 )
@@ -29,6 +26,7 @@ type Cleaner struct {
 	base          string
 	root          *Dir
 	statRequestCh chan *statReq
+	metrics       *Metrics
 }
 
 type Options struct {
@@ -60,7 +58,6 @@ type Counters struct {
 	DeleteAlreadyGoneC atomic.Int64
 	DeleteSkipC        atomic.Int64
 	DeletedBytes       atomic.Uint64
-	DeletedAge         []time.Duration
 
 	// Syscalls
 	ReadDirC    atomic.Int64
@@ -97,6 +94,11 @@ type Candidate struct {
 	ATimeUnix int64
 	BTimeUnix int64
 	Size      uint64
+
+	// enqueuedAt is set when the candidate is sent to the delete channel,
+	// so the Deleter can record how long it waited in the queue. Zero
+	// value means "not (yet) queued for deletion".
+	enqueuedAt time.Time
 }
 
 type statReq struct {
@@ -114,12 +116,16 @@ var (
 	ErrUsage      = errors.New("usage: clean-nfs-cache <path> [<options>]")
 )
 
-func NewCleaner(opts Options, log logger.Logger) *Cleaner {
+func NewCleaner(opts Options, log logger.Logger, metrics *Metrics) *Cleaner {
+	if metrics == nil {
+		metrics = NoopMetrics()
+	}
 	c := &Cleaner{
 		Options: opts,
 		Logger:  log,
 		base:    filepath.Dir(opts.Path),
 		root:    NewDir(filepath.Base(opts.Path)),
+		metrics: metrics,
 	}
 
 	return c
@@ -195,10 +201,16 @@ func (c *Cleaner) Clean(ctx context.Context) error {
 		}()
 	}
 
-	// Obtain the base level for memory usage
-	baseMem := runtime.MemStats{}
-	runtime.ReadMemStats(&baseMem)
-	batchNumber := 0
+	// Per-batch allocation + GC cost via runtime/metrics (no stop-the-world,
+	// unlike runtime.ReadMemStats). prev* hold the previous batch's cumulative
+	// readings so each batch records its own delta.
+	allocs := newAllocSampler()
+	prevAlloc, prevGC := allocs.read()
+	// batchStart is set when the first candidate of a fresh batch arrives,
+	// and reset after the batch is dispatched. Lets us emit a wall-time
+	// histogram of how long each BatchN-sized batch takes to assemble —
+	// slow assembly = scanners are starving.
+	var batchStart time.Time
 
 	for range c.MaxConcurrentStat {
 		running.Add(1)
@@ -240,59 +252,39 @@ func (c *Cleaner) Clean(ctx context.Context) error {
 				continue
 			}
 
+			if n == 0 {
+				batchStart = time.Now()
+			}
 			n++
 			batch = append(batch, candidate)
 			if n < c.BatchN {
 				continue
 			}
+			c.metrics.BatchAssembleDuration.Record(ctx, time.Since(batchStart).Milliseconds())
 
 			// reinsert the "younger" candidates back into the directory tree
 			del, reinsertBackToCache := c.splitBatch(batch)
 
-			now := time.Now()
-			if len(del) > 0 {
-				c.Info(ctx, "delete",
-					zap.Int("count", len(del)),
-					zap.Duration("oldest", now.Sub(time.Unix(del[0].ATimeUnix, 0))),
-					zap.Duration("newest", now.Sub(time.Unix(del[len(del)-1].ATimeUnix, 0))),
-					zap.Ints("histogram", c.histogram(del)),
-				)
-			}
-			if len(reinsertBackToCache) > 0 {
-				c.Info(ctx, "reinsert",
-					zap.Int("count", len(reinsertBackToCache)),
-					zap.Duration("oldest", now.Sub(time.Unix(reinsertBackToCache[0].ATimeUnix, 0))),
-					zap.Duration("newest", now.Sub(time.Unix(reinsertBackToCache[len(reinsertBackToCache)-1].ATimeUnix, 0))),
-					zap.Ints("histogram", c.histogram(reinsertBackToCache)),
-				)
-			}
-
+			c.metrics.BatchReinserted.Add(ctx, int64(len(reinsertBackToCache)))
 			c.reinsertCandidates(reinsertBackToCache)
 
-			total := uint64(0)
+			enqueueTime := time.Now()
 			for _, toDelete := range del {
+				toDelete.enqueuedAt = enqueueTime
 				deleteCh <- toDelete
 				c.DeleteSubmittedC.Add(1)
-				total += toDelete.Size
 			}
+			c.metrics.DeleteSubmitted.Add(ctx, int64(len(del)))
 
-			var mem runtime.MemStats
-			runtime.ReadMemStats(&mem)
-			c.Info(ctx, "memory usage",
-				zap.Int("batch", batchNumber),
-				zap.Int64("files", c.FileC.Load()),
-				zap.Int64("dirs", c.DirC.Load()),
-				zap.Uint64("total_alloc", mem.TotalAlloc),
-				zap.Uint64("num_gc", uint64(mem.NumGC)),
-				zap.Uint64("sys_bytes", mem.Sys-baseMem.Sys),
-				zap.Uint64("alloc_bytes", mem.Alloc-baseMem.Alloc),
-			)
-			c.Info(ctx, "deleting files",
-				zap.Int("count", c.DeleteN),
-				zap.Uint64("bytes", total))
+			alloc, gc := allocs.read()
+			allocDelta, gcDelta := alloc-prevAlloc, gc-prevGC
+			prevAlloc, prevGC = alloc, gc
+			c.metrics.BatchAllocBytes.Record(ctx, int64(allocDelta))
+			c.metrics.BatchGCCycles.Record(ctx, int64(gcDelta))
+			c.metrics.TreeFiles.Record(ctx, c.FileC.Load())
+			c.metrics.TreeDirs.Record(ctx, c.DirC.Load())
 			batch = batch[:0]
 			n = 0
-			batchNumber++
 
 		case err := <-errCh:
 			if !draining && errors.Is(err, ErrMaxRetries) {
@@ -402,14 +394,6 @@ func (d *Dir) IsEmpty() bool {
 	return d.isEmpty()
 }
 
-func (c *Cleaner) timeit(ctx context.Context, message string, fn func()) {
-	start := time.Now()
-	fn()
-	done := time.Since(start).Round(time.Millisecond)
-
-	c.Debug(ctx, message, zap.Duration("duration", done))
-}
-
 func CreateTestDir(path string, nDirs int, nFiles int, fsize int) {
 	os.MkdirAll(path, 0o755)
 
@@ -437,34 +421,6 @@ func CreateTestDir(path string, nDirs int, nFiles int, fsize int) {
 			panic(err)
 		}
 	}
-}
-
-func (c *Cleaner) histogram(candidates []*Candidate) []int {
-	if len(candidates) == 0 {
-		return nil
-	}
-
-	buckets := []int64{10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000} // seconds
-	hist := make([]int, len(buckets)+1)
-
-	nowSec := time.Now().Unix()
-	for _, candidate := range candidates {
-		age := nowSec - candidate.ATimeUnix
-		bucketed := false
-		for i, b := range buckets {
-			if age <= b {
-				hist[i]++
-				bucketed = true
-
-				break
-			}
-		}
-		if !bucketed {
-			hist[len(buckets)]++
-		}
-	}
-
-	return hist
 }
 
 type DiskInfo struct {

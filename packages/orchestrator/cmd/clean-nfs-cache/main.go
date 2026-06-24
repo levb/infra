@@ -5,13 +5,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"math"
 	"os"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/launchdarkly/go-sdk-common/v3/ldvalue"
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
@@ -23,6 +24,12 @@ import (
 	"github.com/e2b-dev/infra/packages/shared/pkg/utils"
 )
 
+// meterExportPeriod controls how often the periodic reader flushes. Short
+// enough that a typical cleaner run flushes at least once mid-flight (so we
+// see metrics even if Shutdown's ForceFlush is interrupted), but not so
+// short that we add meaningful CPU/network overhead.
+const meterExportPeriod = 5 * time.Second
+
 const (
 	serviceName    = "clean-nfs-cache"
 	commitSHA      = ""
@@ -33,14 +40,20 @@ func main() {
 	ctx := context.Background()
 	var log logger.Logger
 	var err error
-	var opts cleaner.Options
+	var cfg runConfig
 
 	var lp telemetry.LogProvider
-	opts, log, lp, err = preRun(ctx)
+	var mp *sdkmetric.MeterProvider
+	var metrics *cleaner.Metrics
+	cfg, log, lp, mp, metrics, err = preRun(ctx)
+	opts := cfg.Cleaner
 	if err != nil {
 		fmt.Println("NFS cache cleaner failed:", err)
 		if lp != nil {
 			lp.Shutdown(ctx)
+		}
+		if mp != nil {
+			mp.Shutdown(ctx)
 		}
 		os.Exit(1)
 	}
@@ -51,10 +64,17 @@ func main() {
 			defer os.Exit(1)
 		}
 		log.Sync()
+		// Force-flush metrics before shutdown; this is a short-lived process
+		// and the last batch of counters would otherwise be dropped.
+		if mp != nil {
+			flushCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = mp.ForceFlush(flushCtx)
+			cancel()
+			mp.Shutdown(ctx)
+		}
 		lp.Shutdown(ctx)
 	}()
 
-	start := time.Now()
 	log.Info(ctx, "starting",
 		zap.Bool("dry_run", opts.DryRun),
 		zap.Uint64("target_files_to_delete", opts.TargetFilesToDelete),
@@ -68,6 +88,7 @@ func main() {
 		zap.Int("max_concurrent_stat", opts.MaxConcurrentStat),
 		zap.Int("max_concurrent_scan", opts.MaxConcurrentScan),
 		zap.Int("max_concurrent_delete", opts.MaxConcurrentDelete),
+		zap.Duration("orphan_grace_period", cleaner.OrphanGracePeriod),
 	)
 
 	// preRun leaves both targets at 0 when disk usage is already at or
@@ -81,7 +102,11 @@ func main() {
 		return
 	}
 
-	c := cleaner.NewCleaner(opts, log)
+	if err = cleaner.VerifyChunksCacheRoot(opts.Path); err != nil {
+		return
+	}
+
+	c := cleaner.NewCleaner(opts, log, metrics)
 	if err = c.Clean(ctx); err != nil {
 		return
 	}
@@ -91,32 +116,16 @@ func main() {
 
 		return
 	}
-
-	mean, sd := standardDeviation(c.DeletedAge)
-	dur := time.Since(start)
-	filesPerSec := float64(c.RemoveC.Load()) / dur.Seconds()
-	bytesPerSec := float64(c.DeletedBytes.Load()) / dur.Seconds()
-	log.Info(ctx, "summary",
-		zap.Bool("dry_run", opts.DryRun),
-		zap.Int64("del_submitted", c.DeleteSubmittedC.Load()),
-		zap.Int64("del_attempted", c.DeleteAttemptC.Load()),
-		zap.Int64("del_already_gone", c.DeleteAlreadyGoneC.Load()),
-		zap.Int64("del_err", c.DeleteErrC.Load()),
-		zap.Int64("del_skip_changed", c.DeleteSkipC.Load()),
-		zap.Int64("del_files", c.RemoveC.Load()),
-		zap.Int64("empty_dirs", c.RemoveDirC.Load()),
-		zap.Uint64("bytes", c.DeletedBytes.Load()),
-		zap.Duration("most_recently_used", minDuration(c.DeletedAge).Round(time.Second)),
-		zap.Duration("least_recently_used", maxDuration(c.DeletedAge).Round(time.Second)),
-		zap.Duration("mean_age", mean.Round(time.Second)),
-		zap.Float64("files_per_second", filesPerSec),
-		zap.Float64("bytes_per_second", bytesPerSec),
-		zap.Duration("duration", dur.Round(time.Second)),
-		zap.Duration("std_deviation", sd.Round(time.Second)))
 }
 
-func preRun(ctx context.Context) (cleaner.Options, logger.Logger, telemetry.LogProvider, error) {
-	var opts cleaner.Options
+// runConfig bundles everything preRun parses. Keeps preRun's return tuple small.
+type runConfig struct {
+	Cleaner cleaner.Options
+}
+
+func preRun(ctx context.Context) (runConfig, logger.Logger, telemetry.LogProvider, *sdkmetric.MeterProvider, *cleaner.Metrics, error) {
+	var cfg runConfig
+	opts := &cfg.Cleaner
 	var featureFlagPresent bool
 
 	flags := flag.NewFlagSet("clean-nfs-cache", flag.ExitOnError)
@@ -134,18 +143,18 @@ func preRun(ctx context.Context) (cleaner.Options, logger.Logger, telemetry.LogP
 
 	args := os.Args[1:] // skip the command name
 	if err := flags.Parse(args); err != nil {
-		return opts, nil, nil, fmt.Errorf("could not parse flags: %w", err)
+		return cfg, nil, nil, nil, nil, fmt.Errorf("could not parse flags: %w", err)
 	}
 
 	args = flags.Args()
 	if len(args) != 1 {
-		return opts, nil, nil, ErrUsage
+		return cfg, nil, nil, nil, nil, ErrUsage
 	}
 	opts.Path = args[0]
 
 	ffc, err := featureflags.NewClient()
 	if err != nil {
-		return opts, nil, nil, err
+		return cfg, nil, nil, nil, nil, err
 	}
 	defer ffc.Close(ctx)
 
@@ -175,14 +184,24 @@ func preRun(ctx context.Context) (cleaner.Options, logger.Logger, telemetry.LogP
 
 	var cores []zapcore.Core
 	logProvider := telemetry.NewNoopLogProvider()
+	var meterProvider *sdkmetric.MeterProvider
+	// Default to noop metrics so cleaner methods are safe to call when no
+	// collector endpoint is configured (e.g. local dev).
+	metrics := cleaner.NoopMetrics()
 	if opts.OtelCollectorEndpoint != "" {
 		var otelCore zapcore.Core
 		var err error
 		otelCore, logProvider, err = newOtelCore(ctx, opts.OtelCollectorEndpoint)
 		if err != nil {
-			return opts, nil, nil, fmt.Errorf("failed to create otel logger: %w", err)
+			return cfg, nil, nil, nil, nil, fmt.Errorf("failed to create otel logger: %w", err)
 		}
 		cores = append(cores, otelCore)
+
+		meterProvider, metrics, err = newOtelMetrics(ctx, opts.OtelCollectorEndpoint)
+		if err != nil {
+			logProvider.Shutdown(ctx)
+			return cfg, nil, nil, nil, nil, fmt.Errorf("failed to create otel metrics: %w", err)
+		}
 	}
 
 	l := utils.Must(logger.NewLogger(logger.LoggerConfig{
@@ -207,8 +226,11 @@ func preRun(ctx context.Context) (cleaner.Options, logger.Logger, telemetry.LogP
 			if logProvider != nil {
 				logProvider.Shutdown(ctx)
 			}
+			if meterProvider != nil {
+				meterProvider.Shutdown(ctx)
+			}
 
-			return opts, nil, nil, fmt.Errorf("could not get disk info: %w", err)
+			return cfg, nil, nil, nil, nil, fmt.Errorf("could not get disk info: %w", err)
 		}
 		targetDiskUsage := uint64(opts.TargetDiskUsagePercent / 100 * float64(diskInfo.Total))
 		if uint64(diskInfo.Used) > targetDiskUsage {
@@ -216,7 +238,60 @@ func preRun(ctx context.Context) (cleaner.Options, logger.Logger, telemetry.LogP
 		}
 	}
 
-	return opts, l, logProvider, nil
+	return cfg, l, logProvider, meterProvider, metrics, nil
+}
+
+// newOtelMetrics mirrors newOtelCore but for the metric pipeline. Returns the
+// MeterProvider so main can flush and shut it down on exit, plus the
+// pre-built Metrics struct holding all cleaner instruments.
+func newOtelMetrics(ctx context.Context, endpoint string) (*sdkmetric.MeterProvider, *cleaner.Metrics, error) {
+	nodeID := env.GetNodeID()
+	serviceInstanceID := uuid.NewString()
+
+	res, err := telemetry.GetResource(ctx, nodeID, serviceName, commitSHA, serviceVersion, serviceInstanceID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create resource: %w", err)
+	}
+
+	// Match the rest of the fleet: render histograms as base-2 exponential
+	// (native) histograms so they auto-bucket and drop straight into Grafana
+	// heatmaps — no hand-picked buckets in the instruments. Kept local (vs a
+	// shared helper) to keep this change scoped to the cleaner; mirrors the
+	// selector telemetry.NewClient installs for every other service.
+	exporter, err := telemetry.NewMeterExporter(ctx,
+		otlpmetricgrpc.WithEndpoint(endpoint),
+		otlpmetricgrpc.WithAggregationSelector(func(kind sdkmetric.InstrumentKind) sdkmetric.Aggregation {
+			if kind == sdkmetric.InstrumentKindHistogram {
+				return sdkmetric.AggregationBase2ExponentialHistogram{MaxSize: 160, MaxScale: 20}
+			}
+
+			return sdkmetric.DefaultAggregationSelector(kind)
+		}),
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create meter exporter: %w", err)
+	}
+
+	mp, err := telemetry.NewMeterProvider(exporter, meterExportPeriod, res)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to create meter provider: %w", err)
+	}
+
+	// telemetry.NewMeterProvider returns the metric.MeterProvider interface,
+	// but our caller needs the concrete *sdkmetric.MeterProvider for
+	// ForceFlush/Shutdown. Type-assert here so the dependency is local.
+	sdkmp, ok := mp.(*sdkmetric.MeterProvider)
+	if !ok {
+		return nil, nil, fmt.Errorf("meter provider was not *sdkmetric.MeterProvider: %T", mp)
+	}
+
+	m, err := cleaner.NewMetrics(sdkmp.Meter("github.com/e2b-dev/infra/packages/orchestrator/cmd/clean-nfs-cache/cleaner"))
+	if err != nil {
+		sdkmp.Shutdown(ctx)
+		return nil, nil, fmt.Errorf("failed to create cleaner metrics: %w", err)
+	}
+
+	return sdkmp, m, nil
 }
 
 func newOtelCore(ctx context.Context, endpoint string) (zapcore.Core, telemetry.LogProvider, error) {
@@ -235,60 +310,6 @@ func newOtelCore(ctx context.Context, endpoint string) (zapcore.Core, telemetry.
 	otelCore := logger.GetOTELCore(logProvider, serviceName)
 
 	return otelCore, logProvider, nil
-}
-
-func standardDeviation(accessed []time.Duration) (mean, stddev time.Duration) {
-	if len(accessed) == 0 {
-		return 0, 0
-	}
-
-	var sum float64
-	for i := range accessed {
-		sum += float64(accessed[i])
-	}
-	mean = time.Duration(sum / float64(len(accessed)))
-
-	var sd float64
-	for i := range accessed {
-		sd += math.Pow(float64(accessed[i]-mean), 2)
-	}
-
-	sd = math.Sqrt(sd / float64(len(accessed)))
-
-	return mean, time.Duration(sd)
-}
-
-func maxDuration(durations []time.Duration) time.Duration {
-	return loop(durations, func(one, two time.Duration) bool {
-		return one > two
-	})
-}
-
-func minDuration(durations []time.Duration) time.Duration {
-	return loop(durations, func(one, two time.Duration) bool {
-		return one < two
-	})
-}
-
-func loop[T any](items []T, betterThan func(one, two T) bool) T {
-	if len(items) == 0 {
-		var t T
-
-		return t
-	}
-
-	if len(items) == 1 {
-		return items[0]
-	}
-
-	var best int
-	for current := 1; current < len(items); current++ {
-		if betterThan(items[current], items[best]) {
-			best = current
-		}
-	}
-
-	return items[best]
 }
 
 var ErrUsage = errors.New("usage: clean-nfs-cache <path> [<options>]")
